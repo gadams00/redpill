@@ -3,7 +3,7 @@
 //! the main thread through `LanState` / `PortalShared`; they never touch the `Fleet`.
 //! Page content comes from `pages.rs`, parsing and validation from `settings.rs` / `pills.rs`.
 
-use crate::fleet::{PillStatus, SightingQueue, UnlistedPill};
+use crate::fleet::{PillStatus, RejectedPill, SightingQueue, UnlistedPill};
 use crate::pages::{self, Join, SettingsView};
 use crate::settings::{self, Settings};
 use crate::store::Store;
@@ -229,6 +229,9 @@ pub struct ViewData {
     pub notice: Option<String>,
     pub status: Vec<PillStatus>,
     pub unlisted: Vec<UnlistedPill>,
+    pub rejected: Vec<RejectedPill>,
+    /// Bluetooth advertisements counted in the last heartbeat period; `None` before the first.
+    pub adverts: Option<u32>,
     pub others: Vec<(String, String)>,
 }
 
@@ -258,6 +261,8 @@ fn render(state: &LanState, notice: Option<&str>, error: Option<&str>) -> String
         stream_id: &settings.stream_id,
         pills: &view.status,
         unlisted: &view.unlisted,
+        rejected: &view.rejected,
+        adverts: view.adverts,
         others: &view.others,
         notice: notice.or(view.notice.as_deref()),
         error,

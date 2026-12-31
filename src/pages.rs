@@ -2,9 +2,9 @@
 //! the content can be tested on the host. Every user- or air-supplied string (SSIDs, Pill names,
 //! host names of other boards) goes through `escape`.
 
-use crate::fleet::{PillStatus, UnlistedPill};
+use crate::fleet::{PillStatus, RejectedPill, UnlistedPill};
 use crate::pills::format_addr;
-use crate::rapt::Reading;
+use crate::rapt::{Reading, Rejected};
 use std::time::Duration;
 
 /// Escape text for use in HTML content or a double-quoted attribute.
@@ -119,8 +119,9 @@ pub fn portal_form(networks: &[String], error: Option<&str>, next_name: &str) ->
          <label>Password<br><input type=password name=pass autocomplete=off></label><br>\
          <button type=submit>Connect</button> <a href=/rescan>Rescan</a></form>\
          <p><b>Your phone will disconnect from this setup network when you press Connect.</b> \
-         That is normal: the board has to switch to your Wi-Fi's channel. Wait about 30 seconds, \
-         rejoin your home Wi-Fi, then open <code>http://{}.local</code>. \
+         That is normal: the board has to switch to your Wi-Fi's channel. It then saves your Wi-Fi and \
+         restarts, and <b>its page can take a few minutes to become reachable</b> on your home network. \
+         Rejoin your home Wi-Fi, wait, then open <code>http://{}.local</code> and reload if it does not load at first. \
          If you already have a redpill, this one may be <code>redpill2.local</code> instead; \
          every board's page lists the others.</p>",
         banner(None, error),
@@ -146,7 +147,8 @@ pub fn portal_join(join: &Join) -> String {
                 "<h1>Connected</h1><p class=ok>This board is <a href=\"http://{h}.local\">http://{h}.local</a> \
                  (or <a href=\"http://{ip}\">http://{ip}</a>) on your home network.</p>\
                  <p>Join your home Wi-Fi again and open that address to name your Pills. \
-                 This setup network closes in 30 seconds.</p>",
+                 This setup network closes in 30 seconds, and the board restarts. \
+                 <b>Its page can take a few minutes to become reachable</b>, so wait and reload if it does not load at first.</p>",
                 h = escape(hostname),
                 ip = escape(ip)
             ),
@@ -167,10 +169,45 @@ pub struct SettingsView<'a> {
     pub stream_id: &'a str,
     pub pills: &'a [PillStatus],
     pub unlisted: &'a [UnlistedPill],
+    pub rejected: &'a [RejectedPill],
+    /// Bluetooth advertisements counted in the last heartbeat period.
+    pub adverts: Option<u32>,
     /// `(host name, ip)` of other redpill boards found on the network.
     pub others: &'a [(String, String)],
     pub notice: Option<&'a str>,
     pub error: Option<&'a str>,
+}
+
+/// A Pill that is on the air but gives no reading: say why, and let an unlisted one be added.
+fn rejected_pill(r: &RejectedPill) -> String {
+    let addr = format_addr(&r.packet.addr);
+    let why = match r.packet.reason {
+        Rejected::Gravity(g) => format!(
+            "its gravity ({:.4}) is outside 0.9&ndash;1.3, so the reading is not used. Float it in liquid, \
+             or redo the calibration in RAPT Brew",
+            g.gravity
+        ),
+        Rejected::Status => "it has only sent status packets, with no reading to use yet".to_string(),
+        Rejected::Unknown => "it sent a packet this firmware does not understand".to_string(),
+    };
+    let hex: String = r.packet.raw().iter().map(|b| format!("{b:02x}")).collect();
+    let add = match &r.name {
+        Some(_) => String::new(),
+        None => format!(
+            "<form method=post action=/pills><input type=hidden name=addr value=\"{a}\">\
+             <input type=text name=name placeholder=\"Name, e.g. Fermenter 1\" maxlength=40 required>\
+             <button name=action value=save>Add</button></form>",
+            a = escape(&addr)
+        ),
+    };
+    format!(
+        "<p><b>{who}</b> heard {age}, but {why}.<br><span class=dim>{addr} &middot; {rssi} dBm &middot; \
+         <code style=\"word-break:break-all\">{hex}</code></span></p>{add}",
+        who = escape(r.name.as_deref().unwrap_or("A Pill")),
+        age = fmt_age(r.age),
+        addr = escape(&addr),
+        rssi = r.packet.rssi,
+    )
 }
 
 pub fn settings_page(v: &SettingsView) -> String {
@@ -185,7 +222,7 @@ pub fn settings_page(v: &SettingsView) -> String {
     // Configured Pills.
     b.push_str("<h2>Your Pills</h2>");
     if v.pills.is_empty() {
-        b.push_str("<p>No Pills yet. Wake one by double-tapping it, then name it below.</p>");
+        b.push_str("<p>No Pills yet. Wake one by double-tapping it, then name it below. A Pill can take a few minutes to show up after you double-tap it.</p>");
     } else {
         b.push_str("<table>");
         for p in v.pills {
@@ -212,7 +249,9 @@ pub fn settings_page(v: &SettingsView) -> String {
     // Heard but not configured.
     b.push_str("<h2>Heard nearby</h2>");
     if v.unlisted.is_empty() {
-        b.push_str("<p class=dim>No other Pills heard in the last 20 minutes. Double-tap a Pill to wake it.</p>");
+        if v.rejected.is_empty() {
+        b.push_str("<p class=dim>No other Pills heard in the last 20 minutes. Double-tap a Pill to wake it; it can take a few minutes to show up here, so reload this page.</p>");
+        }
     } else {
         b.push_str(
             "<p class=dim>Name a Pill to start posting it to Brewfather. \
@@ -231,6 +270,16 @@ pub fn settings_page(v: &SettingsView) -> String {
             ));
         }
         b.push_str("</table>");
+    }
+
+    for r in v.rejected {
+        b.push_str(&rejected_pill(r));
+    }
+    if let Some(n) = v.adverts {
+        b.push_str(&format!(
+            "<p class=dim>Bluetooth: {n} advertisements from all devices in the last 5 minutes.{}</p>",
+            if n == 0 { " Scanning may be stuck; restart the board." } else { "" }
+        ));
     }
 
     // A Pill that has not been heard yet (asleep) can still be added by address.
@@ -282,6 +331,7 @@ pub fn settings_page(v: &SettingsView) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::Rejection;
 
     const A: [u8; 6] = [0xFC, 0xE8, 0xC0, 0x5D, 0x74, 0x76];
     const B: [u8; 6] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
@@ -297,6 +347,8 @@ mod tests {
             stream_id: "abc123",
             pills,
             unlisted,
+            rejected: &[],
+            adverts: None,
             others,
             notice: None,
             error: None,
@@ -362,6 +414,35 @@ mod tests {
     }
 
     #[test]
+    fn rejected_pill_shows_why_and_its_raw_bytes() {
+        let packet = Rejection::new(B, -71, Rejected::Gravity(Reading { gravity: 1.312, ..reading() }), b"PT\x02");
+        let rejected = [RejectedPill { packet, name: None, age: Duration::from_secs(30) }];
+        let mut v = view(&[], &[], &[]);
+        v.rejected = &rejected;
+        let html = settings_page(&v);
+        assert!(html.contains("gravity (1.3120) is outside"));
+        assert!(html.contains("505402"), "raw bytes");
+        assert!(html.contains("name=addr value=\"AA:BB:CC:DD:EE:FF\""));
+        assert!(!html.contains("No other Pills heard"));
+
+        let rejected = [RejectedPill { packet, name: Some("<script>".into()), age: Duration::ZERO }];
+        v.rejected = &rejected;
+        let html = settings_page(&v);
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("value=save>Add</button></form><p"), "no add form for a listed Pill");
+    }
+
+    #[test]
+    fn zero_advertisements_is_flagged_as_a_stuck_scan() {
+        let mut v = view(&[], &[], &[]);
+        assert!(!settings_page(&v).contains("Bluetooth:"));
+        v.adverts = Some(0);
+        assert!(settings_page(&v).contains("may be stuck"));
+        v.adverts = Some(12);
+        assert!(!settings_page(&v).contains("may be stuck"));
+    }
+
+    #[test]
     fn unlisted_pill_gets_an_add_form_for_its_address() {
         let unlisted = [UnlistedPill { addr: B, rssi: -71, reading: reading(), age: Duration::from_secs(30) }];
         let html = settings_page(&view(&[], &unlisted, &[]));
@@ -376,6 +457,7 @@ mod tests {
         let html = settings_page(&view(&[], &[], &[]));
         assert!(html.contains("No Pills yet"));
         assert!(html.contains("No other Pills heard"));
+        assert_eq!(html.matches("a few minutes").count(), 2, "both empty states warn that a Pill takes a while to appear");
         assert!(!html.contains("Other redpill boards"));
     }
 
@@ -428,6 +510,7 @@ mod tests {
         let html = portal_form(&[], None, "redpill2");
         assert!(html.contains("will disconnect"));
         assert!(html.contains("http://redpill2.local"));
+        assert!(html.contains("a few minutes"), "tells the user the board's page is not available at once");
     }
 
     #[test]
@@ -444,6 +527,7 @@ mod tests {
         assert!(done.contains("http://redpill2.local"));
         assert!(done.contains("http://10.0.0.7"));
         assert!(!done.contains("http-equiv=refresh"), "stops reloading once finished");
+        assert!(done.contains("a few minutes"), "warns the board's page is not reachable at once");
         let failed = portal_join(&Join::Failed { reason: "no such network".into() });
         assert!(failed.contains("no such network"));
         assert!(!failed.contains("http-equiv=refresh"));

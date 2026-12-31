@@ -101,6 +101,8 @@ struct BrewfatherPayload {
 struct Shared {
     /// Newest decoded sighting per Pill, waiting for the main thread.
     pending: Mutex<fleet::SightingQueue>,
+    /// Newest RAPT packet per Pill that gave no reading, waiting for the main thread.
+    rejected: Mutex<fleet::RejectionQueue>,
     /// Every Bluetooth advertisement heard from any device, since the last heartbeat.
     adverts: AtomicU32,
     /// RAPT readings decoded successfully, since the last heartbeat.
@@ -594,6 +596,19 @@ fn run_normal(
             }
         }
 
+        let rejected = lock(&shared.rejected).take();
+        for r in rejected {
+            if fleet.on_rejected(r, now) {
+                let hex: String = r.raw().iter().map(|b| format!("{b:02x}")).collect();
+                warn!(
+                    "Heard RAPT Pill {} (rssi {}) but cannot use its packet: {:?}; raw {hex}",
+                    pills::format_addr(&r.addr),
+                    r.rssi,
+                    r.reason
+                );
+            }
+        }
+
         // 2b. The Pill list was edited on the settings page.
         if lan.dirty.load(Ordering::Acquire) {
             let pills = lock(&lan.settings).pills.clone();
@@ -607,9 +622,11 @@ fn run_normal(
 
         // 3. Heartbeat.
         if now.duration_since(last_heartbeat) >= HEARTBEAT_INTERVAL {
+            let adverts = shared.adverts.swap(0, Ordering::Relaxed);
+            lock(&lan.view).adverts = Some(adverts);
             info!(
                 "Still scanning: {} Bluetooth advertisements in the last {} min; RAPT Pill: {} readings, {} other packets; free heap {} bytes (lowest {})",
-                shared.adverts.swap(0, Ordering::Relaxed),
+                adverts,
                 HEARTBEAT_INTERVAL.as_secs() / 60,
                 shared.pill_readings.swap(0, Ordering::Relaxed),
                 shared.pill_other.swap(0, Ordering::Relaxed),
@@ -675,6 +692,7 @@ fn refresh_view(lan: &LanState, fleet: &fleet::Fleet, now: Instant) {
     let mut view = lock(&lan.view);
     view.status = fleet.status(now);
     view.unlisted = fleet.unlisted(now);
+    view.rejected = fleet.rejected(now);
 }
 
 /// Open the setup network and portal alongside the (not yet working) saved Wi-Fi.
@@ -829,7 +847,7 @@ fn scan_forever(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
                 let mfg = data.manufacture_data()?;
                 if mfg.company_identifier == rapt::COMPANY_ID {
                     match rapt::parse(mfg.payload) {
-                        Some(reading) => {
+                        Ok(reading) => {
                             shared.pill_readings.fetch_add(1, Ordering::Relaxed);
                             shared.pending.lock().unwrap_or_else(|e| e.into_inner()).push(fleet::Sighting {
                                 addr: device.addr().as_be_bytes(),
@@ -837,8 +855,14 @@ fn scan_forever(shared: Arc<Shared>, ready: mpsc::Sender<()>) {
                                 reading,
                             });
                         }
-                        None => {
+                        Err(reason) => {
                             shared.pill_other.fetch_add(1, Ordering::Relaxed);
+                            shared.rejected.lock().unwrap_or_else(|e| e.into_inner()).push(fleet::Rejection::new(
+                                device.addr().as_be_bytes(),
+                                device.rssi(),
+                                reason,
+                                mfg.payload,
+                            ));
                         }
                     }
                 }
