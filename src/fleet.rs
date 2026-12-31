@@ -3,7 +3,7 @@
 //! is tested on the host (see `scripts/host-test.sh`).
 
 use crate::pills::Addr;
-use crate::rapt::Reading;
+use crate::rapt::{Reading, Rejected};
 use std::time::{Duration, Instant};
 
 /// Minimum time between successful Brewfather posts for one Pill (its limit is 1 post per device
@@ -102,6 +102,75 @@ impl SightingQueue {
     }
 }
 
+/// Most raw bytes kept of a packet that could not be used.
+pub const RAW_LEN: usize = 32;
+
+/// A packet with the RAPT company id that gave no reading. Only for the log and settings page: it
+/// can never be posted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rejection {
+    pub addr: Addr,
+    pub rssi: i8,
+    pub reason: Rejected,
+    raw: [u8; RAW_LEN],
+    len: u8,
+}
+
+impl Rejection {
+    /// No allocation: this runs in the scan callback. Longer packets are truncated.
+    pub fn new(addr: Addr, rssi: i8, reason: Rejected, payload: &[u8]) -> Self {
+        let len = payload.len().min(RAW_LEN);
+        let mut raw = [0; RAW_LEN];
+        raw[..len].copy_from_slice(&payload[..len]);
+        Rejection { addr, rssi, reason, raw, len: len as u8 }
+    }
+
+    /// The bytes after the company id.
+    pub fn raw(&self) -> &[u8] {
+        &self.raw[..self.len as usize]
+    }
+
+    /// The Pill mixes packet types, so a routine status packet must not replace the more telling
+    /// reason held for the same Pill.
+    fn informativeness(&self) -> u8 {
+        match self.reason {
+            Rejected::Gravity(_) => 2,
+            Rejected::Unknown => 1,
+            Rejected::Status => 0,
+        }
+    }
+}
+
+/// Like `SightingQueue`, for packets that could not be used.
+#[derive(Default)]
+pub struct RejectionQueue {
+    items: Vec<Rejection>,
+}
+
+impl RejectionQueue {
+    pub fn push(&mut self, r: Rejection) {
+        match self.items.iter().position(|i| i.addr == r.addr) {
+            Some(i) if r.informativeness() >= self.items[i].informativeness() => self.items[i] = r,
+            Some(_) => {}
+            None if self.items.len() < SightingQueue::MAX_PILLS => self.items.push(r),
+            None => {}
+        }
+    }
+
+    pub fn take(&mut self) -> Vec<Rejection> {
+        std::mem::take(&mut self.items)
+    }
+}
+
+/// A Pill that is heard but whose packets give no reading, as shown on the settings page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RejectedPill {
+    pub packet: Rejection,
+    /// The configured name, if this Pill is listed.
+    pub name: Option<String>,
+    pub age: Duration,
+}
+
 /// A Pill that is heard but not configured: shown on the settings page so the user can name it.
 /// Its reading is never posted.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,6 +198,7 @@ const MAX_UNLISTED: usize = SightingQueue::MAX_PILLS;
 pub struct Fleet {
     pills: Vec<PillState>,
     unlisted: Vec<(Addr, i8, Reading, Instant)>,
+    rejected: Vec<(Rejection, Instant)>,
 }
 
 impl Fleet {
@@ -139,6 +209,7 @@ impl Fleet {
                 .map(|(addr, name)| PillState::new(addr, name))
                 .collect(),
             unlisted: Vec::new(),
+            rejected: Vec::new(),
         }
     }
 
@@ -232,6 +303,7 @@ impl Fleet {
     /// Record a reading heard from `addr`. Unlisted Pills are remembered only for display, so they
     /// can't be posted.
     pub fn on_heard(&mut self, addr: Addr, rssi: i8, reading: Reading, now: Instant) -> Heard<'_> {
+        self.rejected.retain(|(r, _)| r.addr != addr);
         if let Some(i) = self.pills.iter().position(|p| p.addr == addr) {
             let p = &mut self.pills[i];
             p.latest = Some((reading, now));
@@ -247,9 +319,47 @@ impl Fleet {
         }
     }
 
+    /// Record a packet that gave no reading. Ignored while the Pill has a recent good reading
+    /// (junk and status packets are routine then). Returns true when this is news worth logging:
+    /// a new address, or a different reason for a known one.
+    pub fn on_rejected(&mut self, r: Rejection, now: Instant) -> bool {
+        let recent = |t: Instant| now.saturating_duration_since(t) <= MAX_READING_AGE;
+        let has_reading = self.pills.iter().any(|p| p.addr == r.addr && p.last_heard.is_some_and(|h| recent(h.2)))
+            || self.unlisted.iter().any(|u| u.0 == r.addr && recent(u.3));
+        if has_reading {
+            return false;
+        }
+        if let Some((held, at)) = self.rejected.iter_mut().find(|(h, _)| h.addr == r.addr) {
+            if r.informativeness() < held.informativeness() {
+                return false;
+            }
+            let changed = r.informativeness() != held.informativeness();
+            (*held, *at) = (r, now);
+            return changed;
+        }
+        if self.rejected.len() < MAX_UNLISTED {
+            self.rejected.push((r, now));
+            return true;
+        }
+        false
+    }
+
+    /// Pills heard recently whose packets gave no reading.
+    pub fn rejected(&self, now: Instant) -> Vec<RejectedPill> {
+        self.rejected
+            .iter()
+            .map(|&(packet, t)| RejectedPill {
+                packet,
+                name: self.pills.iter().find(|p| p.addr == packet.addr).map(|p| p.name.clone()),
+                age: now.saturating_duration_since(t),
+            })
+            .collect()
+    }
+
     /// Forget readings older than `MAX_READING_AGE`. Returns the names of the Pills affected.
     pub fn drop_stale(&mut self, now: Instant) -> Vec<String> {
         self.unlisted.retain(|u| now.saturating_duration_since(u.3) <= MAX_READING_AGE);
+        self.rejected.retain(|r| now.saturating_duration_since(r.1) <= MAX_READING_AGE);
         let mut dropped = Vec::new();
         for p in &mut self.pills {
             if let Some((_, heard_at)) = p.latest {
@@ -796,5 +906,77 @@ mod tests {
         assert_eq!((r.gravity, rssi, age), (1.050, -64, mins(4)));
         let b = status.iter().find(|s| s.addr == B).unwrap();
         assert!(b.last.is_none());
+    }
+
+    // ---- packets that give no reading ----
+
+    fn junk(addr: Addr) -> Rejection {
+        Rejection::new(addr, -60, Rejected::Gravity(reading(1.35)), b"PT\x02")
+    }
+
+    fn status_packet(addr: Addr) -> Rejection {
+        Rejection::new(addr, -60, Rejected::Status, b"PT\xb7")
+    }
+
+    #[test]
+    fn rejected_pill_is_reported_once_and_never_posted() {
+        let t0 = Instant::now();
+        let mut fleet = two_pills();
+        assert!(fleet.on_rejected(junk(A), t0));
+        assert!(!fleet.on_rejected(junk(A), t0), "not news again");
+        assert!(fleet.due(t0).is_empty());
+        let got = fleet.rejected(t0 + mins(1));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name.as_deref(), Some("Yellow Pill 1"));
+        assert_eq!(got[0].age, mins(1));
+    }
+
+    #[test]
+    fn a_status_packet_does_not_replace_a_gravity_rejection() {
+        let t0 = Instant::now();
+        let mut fleet = two_pills();
+        assert!(fleet.on_rejected(status_packet(STRANGER), t0));
+        assert!(fleet.on_rejected(junk(STRANGER), t0), "a better reason is news");
+        assert!(!fleet.on_rejected(status_packet(STRANGER), t0));
+        assert_eq!(fleet.rejected(t0)[0].packet, junk(STRANGER));
+
+        let mut q = RejectionQueue::default();
+        q.push(junk(STRANGER));
+        q.push(status_packet(STRANGER));
+        assert_eq!(q.take(), vec![junk(STRANGER)]);
+    }
+
+    #[test]
+    fn a_good_reading_clears_and_suppresses_rejections() {
+        let t0 = Instant::now();
+        let mut fleet = two_pills();
+        fleet.on_rejected(junk(A), t0);
+        fleet.on_heard(A, -60, reading(1.050), t0);
+        assert!(fleet.rejected(t0).is_empty());
+        assert!(!fleet.on_rejected(junk(A), t0 + mins(1)));
+        assert!(fleet.rejected(t0 + mins(1)).is_empty());
+        // Once the good reading is old, rejections show again.
+        assert!(fleet.on_rejected(junk(A), t0 + mins(21)));
+    }
+
+    #[test]
+    fn rejections_expire_and_are_capped() {
+        let t0 = Instant::now();
+        let mut fleet = two_pills();
+        let mut q = RejectionQueue::default();
+        for i in 0..40u8 {
+            fleet.on_rejected(junk([9, 9, 9, 9, 9, i]), t0);
+            q.push(junk([9, 9, 9, 9, 9, i]));
+        }
+        assert_eq!(fleet.rejected(t0).len(), SightingQueue::MAX_PILLS);
+        assert_eq!(q.take().len(), SightingQueue::MAX_PILLS);
+        fleet.drop_stale(t0 + mins(21));
+        assert!(fleet.rejected(t0 + mins(21)).is_empty());
+    }
+
+    #[test]
+    fn long_packets_are_truncated() {
+        let r = Rejection::new(A, 0, Rejected::Unknown, &[7; 100]);
+        assert_eq!(r.raw(), &[7; RAW_LEN][..]);
     }
 }

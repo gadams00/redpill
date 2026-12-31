@@ -17,8 +17,11 @@ RAPT Pill ──BLE──▶ ESP32 ──Wi-Fi──▶ Brewfather (Custom Strea
 ## What you need
 
 - A **Pill** set to broadcast over **Bluetooth** (the mode used with a RAPT temperature controller),
-  not Wi-Fi-only. In that mode it sends one short burst on its configured interval (15 minutes in our
-  testing), so after the first reading the board posts about every 15 minutes.
+  not Wi-Fi-only. How often it broadcasts varies with its firmware: we have seen one short burst per
+  configured interval, and on 2.0.2 about one reading a second. Either way the board posts each Pill at
+  most once every 15 minutes. In the RAPT Brew app:
+  connect to the Pill, open **Setup**, select **Telemetry via Bluetooth**, press **Apply**, then close
+  the app.
 - An **original ESP32** board (the Xtensa dual-core chip, e.g. ESP32-DevKitC / ESP-WROOM-32) with
   4 MB flash and a USB port. Developed and tested on a board with a CP210x USB-serial chip.
   Other chips (ESP32-S3, -C3, ...) are **not** supported as-is.
@@ -139,7 +142,9 @@ On your phone:
    switches to your Wi-Fi's channel while it joins. It saves your Wi-Fi and its name, then restarts
    about 30 seconds later. If it cannot join (wrong password), nothing is saved and the page tells
    you why; reconnect to the setup network and try again.
-5. Rejoin your home Wi-Fi on the phone. The board is now on your network.
+5. Rejoin your home Wi-Fi on the phone. **The board's page on your home network can take a few
+   minutes to become available** after the restart (it has to reconnect, then claim its name), so
+   if `http://redpill.local` or the IP address does not load at first, wait a minute and reload.
 
 With nothing saved, setup mode stays open until you finish. (On a board that already has Wi-Fi, it
 closes by itself after 10 minutes; see "Changing Wi-Fi later".)
@@ -152,6 +157,9 @@ closes by itself after 10 minutes; see "Changing Wi-Fi later".)
 > The setup network itself worked without this.
 
 ### Step 2: open the board's settings page
+
+Give the board a few minutes after step 1. It restarts and reconnects first, so its page may not be
+there right away.
 
 Browse to **`http://redpill.local`** from a computer, iPhone or Mac. On an Android phone use the
 board's **IP address** instead (see below), because `.local` names often don't work on Android.
@@ -166,8 +174,10 @@ On the settings page:
 
 1. Under **Brewfather**, paste your stream ID (or the whole Custom Stream URL from step 1) and
    press **Save**. Nothing is posted until this is set.
-2. Wake your Pill by **double-tapping** it. Within a minute or so it appears under **Heard nearby**,
-   with its address, signal strength and current reading.
+2. Wake your Pill by **double-tapping** it, with the Pill close to the board. **It can take a few
+   minutes to appear** under **Heard nearby**, with its address, signal strength and current reading.
+   The page does not refresh by itself, so reload it. If nothing shows after five minutes or so,
+   double-tap again (the Pill's light should flash) and move it closer.
 3. Type a name for it and press **Add**. That name is the **Brewfather device name**. The board
    posts that Pill's reading right away, then every 15 minutes.
 
@@ -237,7 +247,7 @@ without an update is dropped rather than posted stale.
 
 ## How it behaves
 
-- **The Pill only broadcasts on its own schedule.** Between bursts the board hears nothing from it, so a quiet log is normal; the periodic `Still scanning` line shows it is listening. Double-tapping the Pill makes it transmit for a while, which is handy for testing. Since the board remembers the latest reading, a burst that arrives just before the 15-minute post interval is posted a few seconds later, not lost.
+- **The Pill broadcasts on its own schedule, which varies with firmware.** It may send only a short burst per interval, so a quiet log is normal; the periodic `Still scanning` line shows the board is listening. Double-tapping the Pill makes it transmit for a while, which is handy for testing. Since the board remembers the latest reading, one that arrives just before the 15-minute post interval ends is posted when it does, not lost.
 - **RAPT Brew won't log by itself in Bluetooth-only mode.** That is expected: the Pill has no Wi-Fi/cloud path in that mode. This bridge is what carries its readings to Brewfather.
 - **Keep the board in range.** Roughly a few metres. Liquid and the fermenter walls weaken the
   signal; put the board close to the fermenter.
@@ -260,6 +270,8 @@ without an update is dropped rather than posted stale.
 | `Timeout while running ReadReg command` | Flaky USB link. Retry, or unplug/replug the board and re-attach. |
 | `Found RAPT Pill ... but it is not named yet` | Not a fault. Name it on the settings page to post it. |
 | Pill never appears under *Heard nearby* | Double-tap it, move it closer, check it shows up in the RAPT app. |
+| A Pill vanishes after calibration, or its gravity is shown as outside 0.9-1.3 | Out of liquid its gravity is meaningless. Float it in water; if it does not read about 1.000, use **Forget Calibration** in RAPT Brew and recalibrate. |
+| *It has only sent status packets* | Disconnect and close the RAPT Brew app, leave the Pill floating and wait a few of its telemetry intervals. |
 | Phone: the page never loads (`ERR_TOO_MANY_RETRIES`), but a PC can open it | Android can block apps from reaching devices on your home network. In your phone's settings, allow the **local network / nearby devices** permission for your browser (on a Pixel it is in the app permission settings, outside Chrome's own menu), or try another browser. The board is not at fault. |
 | `redpill.local` does not open | Use the IP address (shown in the log and on the setup "Connected" page). Check your phone/PC is on the same network, not a guest network that isolates devices. |
 | The setup network never appears | A board with saved Wi-Fi only opens it on request (BOOT held 3 s, or the settings page button) or after 5 minutes without ever connecting. |
